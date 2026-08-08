@@ -88,7 +88,17 @@
       lastLocalVolumeChange: 0, // Timestamp of last local volume change
       volumeDebounceTimer: null, // Debounce timer for server volume sync
       volumeRestoredToServer: false, // True after saved volume sent to server on first state
+      seekTarget: 0, // Optimistic seek/track-change position (s), shown until the server confirms
+      seekPendingUntil: 0, // ms epoch: suppress stale pre-seek position echoes until then
+      trackChangePending: false, // optimistic next/prev/play_index in flight (see changeTrack)
    };
+
+   // Optimistic-UI timing. Coupled: an echo must converge to the target within the
+   // window, and the buffered-position correction (music-playback.js) keeps the
+   // reported position below the target until the ring drains — so the window must
+   // outlast that drain. Move the two together.
+   const SEEK_OPTIMISTIC_MS = 2000; // show the optimistic target this long before releasing
+   const SEEK_CONVERGE_SEC = 1.5; // an echo within this of the target counts as "caught up"
 
    /**
     * Initialize UI bindings
@@ -118,23 +128,23 @@
             if (s.paused) {
                DawnMusicPlayback.control('play');
             } else if (s.queueLength > 0) {
-               DawnMusicPlayback.control('play_index', { index: s.queueIndex });
+               changeTrack('play_index', { index: s.queueIndex });
             }
          },
          onPause: function () {
             DawnMusicPlayback.control('pause');
          },
          onPrevious: function () {
-            DawnMusicPlayback.control('previous');
+            changeTrack('previous');
          },
          onNext: function () {
-            DawnMusicPlayback.control('next');
+            changeTrack('next');
          },
          onStop: function () {
             DawnMusicPlayback.control('stop');
          },
          onSeekTo: function (e) {
-            DawnMusicPlayback.control('seek', { position_sec: e.time });
+            beginSeek(e.time);
          },
       });
    }
@@ -236,6 +246,10 @@
       // Progress bar seeking
       if (elements.progressBar) {
          elements.progressBar.addEventListener('click', handleSeek);
+         // role="slider" must be keyboard-operable (WCAG 2.1.1). Arrows scoped to the
+         // bar's own focus — no collision with the tablist (that only fires on the tab
+         // strip). Left/Right ±5s, PageUp/Dn ±15s, Home/End to start/end.
+         elements.progressBar.addEventListener('keydown', handleProgressKey);
       }
 
       // Volume
@@ -488,7 +502,7 @@
          DawnMusicPlayback.control('play');
       } else if (state.queueLength > 0) {
          // Have queue items - play from current index
-         DawnMusicPlayback.control('play_index', { index: state.queueIndex });
+         changeTrack('play_index', { index: state.queueIndex });
       } else {
          // Nothing in queue, open library search
          switchTab('library');
@@ -506,9 +520,47 @@
       const rect = elements.progressBar.getBoundingClientRect();
       const percent = (e.clientX - rect.left) / rect.width;
       const state = DawnMusicPlayback.getState();
-      const seekTime = percent * state.durationSec;
+      beginSeek(percent * state.durationSec);
+   }
 
-      DawnMusicPlayback.control('seek', { position_sec: seekTime });
+   /**
+    * Keyboard seek for the role="slider" progress bar.
+    * @param {KeyboardEvent} e
+    */
+   function handleProgressKey(e) {
+      const st = DawnMusicPlayback.getState();
+      const dur = st.durationSec || 0;
+      if (dur <= 0) return;
+      // Accumulate off the pending optimistic target so repeated presses add up.
+      const pending = localState.seekPendingUntil && Date.now() < localState.seekPendingUntil;
+      const base = pending ? localState.seekTarget : st.positionSec || 0;
+      let target;
+      switch (e.key) {
+         case 'ArrowRight':
+         case 'ArrowUp':
+            target = base + 5;
+            break;
+         case 'ArrowLeft':
+         case 'ArrowDown':
+            target = base - 5;
+            break;
+         case 'PageUp':
+            target = base + 15;
+            break;
+         case 'PageDown':
+            target = base - 15;
+            break;
+         case 'Home':
+            target = 0;
+            break;
+         case 'End':
+            target = dur;
+            break;
+         default:
+            return;
+      }
+      e.preventDefault();
+      beginSeek(Math.max(0, Math.min(dur, target)));
    }
 
    /**
@@ -545,14 +597,14 @@
     * Handle next button — server handles shuffle/repeat logic
     */
    function handleNext() {
-      DawnMusicPlayback.control('next');
+      changeTrack('next');
    }
 
    /**
     * Handle previous button — server handles shuffle/repeat logic
     */
    function handlePrevious() {
-      DawnMusicPlayback.control('previous');
+      changeTrack('previous');
    }
 
    /**
@@ -765,6 +817,17 @@
          DawnMusicPlayback.queue('list');
       }
 
+      // Reconcile an optimistic track-change: changeTrack() resets the bar to 0 assuming
+      // the track advances. If the server shows the index did NOT move (end of queue, or
+      // a rejected change), release the pending window now so the bar doesn't sit at 0
+      // for the full timeout and then snap back to the still-playing track's position.
+      if (localState.trackChangePending) {
+         localState.trackChangePending = false;
+         if (!queueChanged) {
+            localState.seekPendingUntil = 0;
+         }
+      }
+
       // Queue is now persisted server-side in SQLite — no localStorage restore needed
       localState.queueRestored = true;
 
@@ -811,19 +874,89 @@
     * @param {number} durationSec - Total duration in seconds
     */
    function handlePositionUpdate(positionSec, durationSec) {
-      // Update progress bar
-      if (elements.progressFill && durationSec > 0) {
-         const percent = (positionSec / durationSec) * 100;
-         elements.progressFill.style.width = `${percent}%`;
+      // While a seek/track-change is pending, ignore position echoes until the
+      // server's reported position converges to the target — otherwise a stale
+      // pre-change update would snap the bar back before jumping forward again.
+      if (localState.seekPendingUntil && Date.now() < localState.seekPendingUntil) {
+         if (Math.abs(positionSec - localState.seekTarget) > SEEK_CONVERGE_SEC) {
+            return;
+         }
+         localState.seekPendingUntil = 0; // server caught up — resume live updates
       }
+      applyProgress(positionSec, durationSec);
+   }
 
-      // Update time displays
+   /**
+    * Render a position onto the progress bar + time displays.
+    * @param {number} positionSec
+    * @param {number} durationSec
+    */
+   function applyProgress(positionSec, durationSec) {
+      if (elements.progressFill && durationSec > 0) {
+         elements.progressFill.style.width = `${(positionSec / durationSec) * 100}%`;
+      }
+      // Keep the role="slider" value truthful to assistive tech (WCAG 4.1.2). The bar
+      // is the single render authority, so the optimistic jump is reflected here too.
+      if (elements.progressBar && durationSec > 0) {
+         elements.progressBar.setAttribute('aria-valuenow', String(Math.round(positionSec)));
+         elements.progressBar.setAttribute('aria-valuemax', String(Math.round(durationSec)));
+         elements.progressBar.setAttribute(
+            'aria-valuetext',
+            `${formatTime(positionSec)} of ${formatTime(durationSec)}`
+         );
+      }
       if (elements.currentTime) {
          elements.currentTime.textContent = formatTime(positionSec);
       }
       if (elements.totalTime) {
          elements.totalTime.textContent = formatTime(durationSec);
       }
+   }
+
+   /**
+    * Optimistic-UI helper: render a target position now and suppress stale position
+    * echoes until the server's reported position converges to it.
+    * @param {number} targetSec
+    */
+   function optimisticPosition(targetSec) {
+      const durationSec = DawnMusicPlayback.getState().durationSec || 0;
+      localState.seekTarget = targetSec;
+      localState.seekPendingUntil = Date.now() + SEEK_OPTIMISTIC_MS;
+      // Snap the discrete optimistic jump instead of sliding it through the fill's
+      // 0.1s width transition (which undercuts the "instant" feel and is exactly the
+      // large motion prefers-reduced-motion users opt out of). Live incremental
+      // updates keep the CSS ease.
+      if (elements.progressFill) {
+         elements.progressFill.style.transition = 'none';
+      }
+      applyProgress(targetSec, durationSec);
+      if (elements.progressFill) {
+         void elements.progressFill.offsetWidth; // commit the snap, then restore the ease
+         elements.progressFill.style.transition = '';
+      }
+   }
+
+   /**
+    * Seek with optimistic UI: jump the bar to the target immediately.
+    * @param {number} seekTime - Target position in seconds
+    */
+   function beginSeek(seekTime) {
+      if (typeof seekTime !== 'number' || !isFinite(seekTime)) return;
+      optimisticPosition(seekTime);
+      DawnMusicPlayback.control('seek', { position_sec: seekTime });
+   }
+
+   /**
+    * Track-change control (next/previous/play_index) with optimistic UI: reset the
+    * bar to 0 immediately so it doesn't lag on the old track's position until the
+    * server echoes the new track's music_state.
+    * @param {string} action
+    * @param {object} [opts]
+    */
+   function changeTrack(action, opts) {
+      localState.trackChangePending = true;
+      optimisticPosition(0);
+      DawnMusicPlayback.control(action, opts);
    }
 
    /**
@@ -1429,7 +1562,7 @@
          item.addEventListener('dblclick', (e) => {
             if (e.target.closest('.music-queue-remove-btn')) return;
             const index = parseInt(item.dataset.index);
-            DawnMusicPlayback.control('play_index', { index: index });
+            changeTrack('play_index', { index: index });
          });
       });
 
